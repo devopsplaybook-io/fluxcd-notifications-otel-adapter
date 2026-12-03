@@ -18,6 +18,7 @@ fluxcd-notifications-otel-adapter/
     OTelContext.ts        # Calls createOTelContext() once and re-exports its accessors
     App.spec.ts           # Route integration tests (Fastify inject on registerRoutes)
     AppLifecycle.spec.ts  # Startup/shutdown and signal handling tests
+    AppLogs.spec.ts       # OTLP log export contract tests (body, attributes, severity, timestamp)
     AppMetrics.spec.ts    # Metric emission tests
     Config.spec.ts        # Config construction and reload delegation tests
     OTelContext.spec.ts   # OTelContext wiring tests
