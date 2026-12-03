@@ -32,7 +32,7 @@ jest.mock("./Config", () => ({ Config: jest.fn() }));
 
 // swc hoists static imports above the mock declarations, so load the module
 // under test with an in-place require after jest.mock registration.
-const { registerRoutes, sanitizeForConsole, truncate } = require("./AppRoutes");
+const { registerRoutes, sanitizeText, truncate } = require("./AppRoutes");
 const { FASTIFY_OPTIONS } = require("./App");
 const { MAX_TRACKED_METRIC_LABEL_VALUES } = require("./BoundedLabelSet");
 
@@ -73,53 +73,53 @@ function fullFluxPayload(): FluxEventPayload {
   };
 }
 
-describe("sanitizeForConsole", () => {
+describe("sanitizeText", () => {
   it("removes an OSC sequence terminated by BEL", () => {
-    expect(sanitizeForConsole("a\u001b]0;title\u0007b")).toBe("ab");
+    expect(sanitizeText("a\u001b]0;title\u0007b")).toBe("ab");
   });
 
   it("removes an OSC sequence terminated by ESC backslash", () => {
-    expect(sanitizeForConsole("a\u001b]8;;url\u001b\\b")).toBe("ab");
+    expect(sanitizeText("a\u001b]8;;url\u001b\\b")).toBe("ab");
   });
 
   it("drops an unterminated OSC through the end of the string", () => {
-    expect(sanitizeForConsole("\u001b]unterminated")).toBe("");
+    expect(sanitizeText("\u001b]unterminated")).toBe("");
   });
 
   it("removes a complete CSI sequence", () => {
-    expect(sanitizeForConsole("a\u001b[31mred\u001b[0m")).toBe("ared");
+    expect(sanitizeText("a\u001b[31mred\u001b[0m")).toBe("ared");
   });
 
   it("removes a CSI sequence with intermediates", () => {
-    expect(sanitizeForConsole("a\u001b[1 qb")).toBe("ab");
+    expect(sanitizeText("a\u001b[1 qb")).toBe("ab");
   });
 
   it("keeps the payload after an incomplete CSI sequence", () => {
-    expect(sanitizeForConsole("a\u001b[1")).toBe("a1");
+    expect(sanitizeText("a\u001b[1")).toBe("a1");
   });
 
   it("removes other two-character escapes", () => {
-    expect(sanitizeForConsole("a\u001bMb")).toBe("ab");
+    expect(sanitizeText("a\u001bMb")).toBe("ab");
   });
 
   it("replaces a bare ESC that starts no escape sequence with a space", () => {
-    expect(sanitizeForConsole("a\u001bxb")).toBe("a xb");
+    expect(sanitizeText("a\u001bxb")).toBe("a xb");
   });
 
   it("replaces C0, DEL and C1 controls with spaces and keeps astral text", () => {
-    expect(sanitizeForConsole("a\u0000b\u007fc\u0085d")).toBe("a b c d");
-    expect(sanitizeForConsole("a😀b")).toBe("a😀b");
+    expect(sanitizeText("a\u0000b\u007fc\u0085d")).toBe("a b c d");
+    expect(sanitizeText("a😀b")).toBe("a😀b");
   });
 
   it("sanitizes a worst-case 16 KiB OSC-start payload in single-digit milliseconds", () => {
     const payload = "\u001b]".repeat(8 * 1024);
     expect(payload.length).toBe(16 * 1024);
-    sanitizeForConsole(payload); // warm up
+    sanitizeText(payload); // warm up
     const samples: number[] = [];
     let result = "";
     for (let i = 0; i < 5; i++) {
       const start = performance.now();
-      result = sanitizeForConsole(payload);
+      result = sanitizeText(payload);
       samples.push(performance.now() - start);
     }
     expect(result).toBe("");
@@ -394,6 +394,33 @@ describe("App API routes", () => {
       const record = mockRawEmit.mock.calls[0][0];
       expect(record.body).toBe(
         "unknown: ReconciliationSucceeded - line1\nline2 \u001b[31mred\u001b[0m",
+      );
+    });
+
+    it("should sanitize input-derived OTel attributes but keep the body raw", async () => {
+      await postEvent({
+        message: "line1\nline2 \u001b[31mred\u001b[0m",
+        reason: "Reason\u001b[31mX\u001b[0m\nnext",
+        metadata: { cluster: "cluster\u0000name" },
+        reportingController: "ctrl\u001bMroller",
+      });
+
+      const record = mockRawEmit.mock.calls[0][0];
+      expect(record.attributes["flux.reason"]).toBe("ReasonX next");
+      expect(record.attributes["flux.cluster"]).toBe("cluster name");
+      expect(record.attributes["flux.reporting_controller"]).toBe("ctrlroller");
+      for (const value of Object.values(record.attributes)) {
+        if (typeof value === "string") {
+          const hasControl = [...value].some((char) => {
+            const code = char.codePointAt(0) ?? 0;
+            return code <= 0x1f || (code >= 0x7f && code <= 0x9f);
+          });
+          expect(hasControl).toBe(false);
+        }
+      }
+      expect(record.attributes["flux.attributes.truncated"]).toBeUndefined();
+      expect(record.body).toBe(
+        "cluster\u0000name: Reason\u001b[31mX\u001b[0m\nnext - line1\nline2 \u001b[31mred\u001b[0m",
       );
     });
 

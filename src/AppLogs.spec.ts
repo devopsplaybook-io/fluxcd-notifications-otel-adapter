@@ -92,6 +92,8 @@ function eventRecords(): CapturedLogRecord[] {
 
 let initialSigtermListeners: Function[] = [];
 let initialSigintListeners: Function[] = [];
+let initialUnhandledRejectionListeners: Function[] = [];
+let initialUncaughtExceptionListeners: Function[] = [];
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -100,6 +102,8 @@ beforeEach(() => {
   resetConfig();
   initialSigtermListeners = process.listeners("SIGTERM");
   initialSigintListeners = process.listeners("SIGINT");
+  initialUnhandledRejectionListeners = process.listeners("unhandledRejection");
+  initialUncaughtExceptionListeners = process.listeners("uncaughtException");
 });
 
 afterEach(async () => {
@@ -114,6 +118,16 @@ afterEach(async () => {
   for (const listener of process.listeners("SIGINT")) {
     if (!initialSigintListeners.includes(listener)) {
       process.removeListener("SIGINT", listener);
+    }
+  }
+  for (const listener of process.listeners("unhandledRejection")) {
+    if (!initialUnhandledRejectionListeners.includes(listener)) {
+      process.removeListener("unhandledRejection", listener);
+    }
+  }
+  for (const listener of process.listeners("uncaughtException")) {
+    if (!initialUncaughtExceptionListeners.includes(listener)) {
+      process.removeListener("uncaughtException", listener);
     }
   }
   jest.restoreAllMocks();

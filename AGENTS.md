@@ -80,7 +80,7 @@ The constructor also overrides `VERSION` with the application's `package.json` v
 3. Authentication runs in the same `onRequest` phase, still before body parsing: when `WEBHOOK_AUTHORIZATION_HEADER` is set, the request must carry the exact same `Authorization` header (timing-safe, `401` + `WWW-Authenticate: Bearer` otherwise). An unauthenticated malformed or oversized body therefore gets `401`, not `400`/`413`. Authentication is active whenever the header is set regardless of `WEBHOOK_AUTH_REQUIRED`; the switch only adds a fail-closed startup guard (refuses to start when required but the header is empty). The authorization headers are secrets provided as environment variables (in Kubernetes via `secretKeyRef` from a Secret), never from `config.json` or a ConfigMap
 4. Fastify rejects oversized bodies (`413`, 64 KiB limit) and unsupported content types (`415`) before the handler runs
 5. The handler requires only a non-empty `message`: a missing/blank message is `400 invalid_payload`. `reason` and `metadata.cluster` default to `unknown`; a non-string `severity` is treated as absent (`unknown`) without failing the request
-6. Accepted events are emitted as one OTel log record via `StandardLogger.getLogger().emit()` when a logs endpoint is configured: severity mapped from the Flux severity (info→INFO, error→ERROR, warn/warning→WARN, else INFO), body `<cluster>: <reason> - <message>`, and `flux.*` attributes (cluster, reason, severity, object kind/name/namespace/apiVersion/uid, revision, reporting_controller, `flux.message.truncated`, `flux.attributes.truncated` when applicable) with the request OTel context attached. A console line `[level] [fluxcd-notifications] <body>` is printed unless `OPENTELEMETRY_CONSOLE_LOG_MODE` is `fallback` with a logs endpoint configured or `never` (info → stdout, warn/error → stderr); with no logs endpoint the event goes to the console only through the module logger, which honours the same mode. Every input-derived string attribute is capped at 256 code points (code-point aware, never splitting a surrogate pair)
+6. Accepted events are emitted as one OTel log record via `StandardLogger.getLogger().emit()` when a logs endpoint is configured: severity mapped from the Flux severity (info→INFO, error→ERROR, warn/warning→WARN, else INFO), body `<cluster>: <reason> - <message>`, and `flux.*` attributes (cluster, reason, severity, object kind/name/namespace/apiVersion/uid, revision, reporting_controller, `flux.message.truncated`, `flux.attributes.truncated` when applicable) with the request OTel context attached. A console line `[level] [fluxcd-notifications] <body>` is printed unless `OPENTELEMETRY_CONSOLE_LOG_MODE` is `fallback` with a logs endpoint configured or `never` (info → stdout, warn/error → stderr); with no logs endpoint the event goes to the console only through the module logger, which honours the same mode. Every input-derived string attribute is sanitized (ANSI escape sequences and C0/C1 control characters stripped before truncation) and capped at 256 code points (code-point aware, never splitting a surrogate pair); the OTel record body keeps the raw values
 7. Events are counted in `events_total{cluster, reason, severity}`; counters are only exported when a metrics endpoint is configured. The `cluster` and `reason` labels are input-derived but the series count is bounded: each process emits at most the first 64 distinct normalized values per label and maps every further new value to `other` (raw values stay in the log record/body), so `events_total` has at most 65 × 65 × 4 = 16,900 series
 8. The response is `{"status":"ok"}`; a health check is available at `GET /api/status` → `{ started: true, version: "<version>" }`
 
@@ -96,11 +96,11 @@ Rejection reasons counted exactly once in `rejected_events_total{reason}`: `inva
 
 `TRUST_PROXY` is resolved by `src/TrustProxy.ts` and passed to Fastify `trustProxy`; startup logs the resulting client-IP model (direct peer, trust all forwarded headers, or trusted proxy ranges).
 
-Fixed Fastify limits (`src/App.ts`): body 64 KiB, connection timeout 10 s, request timeout 15 s, keep-alive timeout 72 s. Shutdown closes the HTTP server and flushes telemetry under a single 10 s bound (exit 1 when either fails, 0 on a clean or timed-out shutdown). The log queue is 2 048 records; a worst-case record is ~75 KiB (16 384-code-point message up to ~64 KiB UTF-16 plus ~10 KiB of 256-code-point attributes), so a full queue can retain roughly 150 MiB and an in-flight export a second copy (~300 MiB). `otel-utils-fastify` additionally logs one WARN per client error (`statusCode < 500`), so a malformed/oversized body produces a library line plus the adapter's sampled record.
+Fixed Fastify limits (`src/App.ts`): body 64 KiB, connection timeout 10 s, request timeout 15 s, keep-alive timeout 72 s. Shutdown closes the HTTP server and flushes telemetry under a single 10 s bound (exit 1 when either fails or when the bound is reached before the flush completes; 0 only on a clean shutdown). The log queue is 2 048 records; a worst-case record is ~75 KiB (16 384-code-point message up to ~64 KiB UTF-16 plus ~10 KiB of 256-code-point attributes), so a full queue can retain roughly 150 MiB and an in-flight export a second copy (~300 MiB). `otel-utils-fastify` additionally logs one WARN per client error (`statusCode < 500`), so a malformed/oversized body produces a library line plus the adapter's sampled record.
 
 ### Graceful Shutdown
 
-On `SIGTERM`/`SIGINT` the server stops accepting requests, closes Fastify and flushes logs/traces/metrics under one 10 s bound: it exits 1 when the close or a flush fails and 0 on a clean shutdown or when the bound is reached; a second signal exits immediately with code 1.
+On `SIGTERM`/`SIGINT` the server stops accepting requests, closes Fastify and flushes logs/traces/metrics under one 10 s bound: it exits 1 when the close or a flush fails, or when the bound is reached before the flush completes, and exits 0 only on a clean shutdown; a second signal exits immediately with code 1. SIGTERM/SIGINT handlers are registered once per process (the per-start `stopPromise`/`shuttingDown` state is reset on every `start()`), and `main()` installs `unhandledRejection`/`uncaughtException` handlers once that log and exit 1.
 
 ## Configuration
 
@@ -145,7 +145,7 @@ Project-specific configuration values:
 GitHub Actions workflows use reusable workflows from `devopsplaybook-io/common-utils`:
 
 - `pr-check.yml` — runs on PR to `main`: version check, `npm ci`, build, lint, test, coverage upload, audit gate (high/critical production advisories) and Docker build/push of `beta-pr-<n>` and `beta`
-- `main-build.yml` — runs on merge to `main`: audit and promotion of the exact PR-validated image to `0.14.1`, `0.14`, `0`, `latest` and `beta` (no rebuild)
+- `main-build.yml` — runs on merge to `main`: audit and promotion of the exact PR-validated image to `0.18.0`, `0.18`, `0`, `latest` and `beta` (no rebuild)
 
 ## Post-Change Validation
 
@@ -157,7 +157,7 @@ npm run lint     # oxlint check
 npm test         # Jest tests with coverage
 ```
 
-All three must pass. Jest enforces global coverage thresholds of 85% statements, 80% branches, 85% functions and 85% lines (`jest.config.js`). Current numbers on `main`: 226 tests, 98.16% statements/lines, 94.38% branches, 100% functions.
+All three must pass. Jest enforces global coverage thresholds of 85% statements, 80% branches, 85% functions and 85% lines (`jest.config.js`). Current numbers on `main`: 232 tests, 98.44% statements/lines, 94.84% branches, 100% functions.
 
 For changes touching deployment examples or documentation paths, also verify the Kustomize output still builds:
 

@@ -18,7 +18,7 @@ Delivery semantics:
 
 - **At-most-once from the adapter.** Events are not persisted, deduplicated or replayed. A crash, a restart or an exhausted shutdown bound loses buffered records.
 - **Batched, best-effort export.** Records sit in an in-memory queue of 2 048 entries. They are exported when 512 records accumulate or when `OPENTELEMETRY_COLLECTOR_EXPORT_LOGS_INTERVAL_SECONDS` elapses (default 60 s), whichever comes first. Each export attempt is bounded to 30 s. The OpenTelemetry SDK may retry a transient export failure, so a lost response can duplicate a batch even though the adapter emits each event once. A worst-case record is a 16 384-code-point message (up to ~64 KiB of UTF-16 data) plus ~10 KiB of 256-code-point attributes and record overhead (~75 KiB): a full queue can retain roughly 150 MiB, and an in-flight export can hold a second copy (~300 MiB).
-- **Bounded graceful shutdown.** On `SIGTERM` or `SIGINT` the adapter stops accepting requests, then closes the HTTP server and flushes logs, traces and metrics under a **single 10 s bound**. It exits **1** when the close or any flush fails, and **0** on a clean shutdown or when the bound is reached (records still buffered then are lost). A second signal during shutdown exits immediately with code 1.
+- **Bounded graceful shutdown.** On `SIGTERM` or `SIGINT` the adapter stops accepting requests, then closes the HTTP server and flushes logs, traces and metrics under a **single 10 s bound**. It exits **1** when the close or any flush fails, or when the bound is reached before the flush completes (records still buffered then are lost); it exits **0** only on a clean shutdown. A second signal during shutdown exits immediately with code 1. The signal handlers are registered once per process, and `unhandledRejection` / `uncaughtException` are logged and exit 1.
 - **Timestamp.** A valid RFC3339 `timestamp` between 2000-01-01 and one hour in the future is used as the record timestamp; otherwise the receipt time is used.
 
 ## Severity mapping
@@ -56,7 +56,7 @@ The record body is `<cluster>: <reason> - <message>`. Structured attributes:
 | `flux.attributes.truncated` | `true` only when a non-message input attribute was truncated to 256 code points                             |
 | `trace.id` / `span.id`      | Request trace/span correlation attributes added when a logs endpoint is configured; joinable to a trace only when a traces endpoint is also configured (see below) |
 
-Every input-derived string attribute is capped at 256 code points; truncation never splits a surrogate pair. Truncation of a non-message attribute sets `flux.attributes.truncated=true`.
+Every input-derived string attribute is sanitized and capped at 256 code points: ANSI escape sequences and C0/C1 control characters are stripped from attribute values before truncation, and truncation never splits a surrogate pair. Truncation of a non-message attribute sets `flux.attributes.truncated=true`. The record body keeps the **raw** values on purpose: it is structured text that may legitimately span lines, and with fail-open authentication an attacker can still place control characters there, so log backends and viewers must treat the exported body as untrusted opaque text. Only the console mirror is sanitized, so an event cannot forge terminal lines.
 
 When metadata carries several `…/revision` keys, the kustomize, helm, source then notification revision is used, in that order, followed by the alphabetically first remaining key.
 
@@ -92,7 +92,7 @@ Rejection **logs are sampled; the metric is exact.** `rejected_events_total` inc
 - Unknown routes (404) log the sampled line at **INFO**, not WARN.
 - The logged route is the method and path with the query string removed, sanitized and truncated to 120 characters, so credentials in a query string are never logged.
 - `invalid_payload` logs the body **structure and types only** (`body_type=object key_count=2 has_message=true message_type=string`, or `body_type=null|array|string|…`): never key names, excerpts or values, because a rejected body can contain credentials. `invalid_json` deliberately logs no body.
-- Console rendering strips ANSI escape sequences and control characters so an event cannot forge log lines; the OTel record keeps the raw values.
+- Console rendering strips ANSI escape sequences and control characters so an event cannot forge log lines; input-derived OTel attribute values are sanitized the same way, while the OTel record body keeps the raw values (see [Log record body and attributes](#log-record-body-and-attributes)).
 
 Server errors (5xx) are logged at ERROR and are **not** counted as rejections. A 5xx response always carries a fixed generic body (`{"statusCode": <code>, "error": "Internal Server Error"}`); the error message and code stay in the server logs, never in the response. Informative 4xx bodies are unchanged.
 
@@ -106,7 +106,7 @@ Rate limiting and authentication both run in the Fastify `onRequest` phase, befo
 Limiter properties to account for when sizing it (a documented trade-off, not a guarantee):
 
 - The fixed 60 s window is anchored to each client's first request, not to wall-clock minutes: a client can spend the full limit late in one window and the full limit again right after the boundary, so up to **2× the limit** can pass across a boundary.
-- On overflow (more than 10 000 tracked clients) the limiter scans the whole map, purges expired windows, then evicts the oldest window; eviction resets that client's counter. The cap bounds memory, it is not a hard global limit.
+- On overflow (more than 10 000 tracked clients) the limiter scans the whole map, purges expired windows, then evicts the oldest window; eviction resets that client's counter. The cap bounds memory, it is not a hard global limit. The overflow scan is **O(n)** over at most 10 000 clients (and, for the rejection sampler, 256 keys), runs only at capacity, and is an accepted trade-off.
 - There is **no global cap**: worst-case admitted traffic is approximately tracked clients × limit per minute, so also rate-limit at the ingress.
 
 `otel-utils-fastify` logs client errors (`statusCode < 500`) once per request from its `onError` hook. A malformed JSON, oversized or unsupported body therefore produces a library WARN **plus** the adapter's own sampled record. This is bounded by the now-global limiter and by the log queue sizing; version 1.7.1 has no option to disable the library line, and the adapter's own record must not be silenced because it carries the rejection reason.
@@ -183,7 +183,7 @@ The adapter prints `[info] [fluxcd-notifications] my-cluster: ReconciliationSucc
 
 This adapter is meant to be deployed alongside your FluxCD installation in Kubernetes.
 
-The Kustomize base in [docs/deployments/kubernetes/kubernetes](docs/deployments/kubernetes/kubernetes) is the authoritative example; the [kubernetes-nodeport](docs/deployments/kubernetes/kubernetes-nodeport) overlay changes only the Service type. It deploys the image pinned to `0.14.1`, enables the logs collector, leaves the traces and metrics endpoints empty, requires the webhook Secret to be created before applying the manifests (`WEBHOOK_AUTH_REQUIRED=true`) and includes a NetworkPolicy (see [Securing the webhook endpoint](#securing-the-webhook-endpoint)).
+The Kustomize base in [docs/deployments/kubernetes/kubernetes](docs/deployments/kubernetes/kubernetes) is the authoritative example; the [kubernetes-nodeport](docs/deployments/kubernetes/kubernetes-nodeport) overlay changes only the Service type. It deploys the image pinned to `0.18.0`, enables the logs collector, leaves the traces and metrics endpoints empty, requires the webhook Secret to be created before applying the manifests (`WEBHOOK_AUTH_REQUIRED=true`) and includes a NetworkPolicy (see [Securing the webhook endpoint](#securing-the-webhook-endpoint)).
 
 ### Kustomize
 
@@ -272,7 +272,7 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       containers:
-        - image: devopsplaybookio/fluxcd-notifications-otel-adapter:0.14.1
+        - image: devopsplaybookio/fluxcd-notifications-otel-adapter:0.18.0
           name: fluxcd-notifications-otel-adapter
           # Authorization headers are secrets: they must come from a Secret
           # (secretKeyRef), never from a ConfigMap or config.json.
@@ -428,7 +428,7 @@ Fixed limits (not configurable):
 - metric label cardinality: at most 64 distinct values per label per process (further new values become `other`);
 - truncation counts code points, so it never splits a surrogate pair;
 - HTTP connection timeout 10 s, request timeout 15 s, keep-alive timeout 72 s;
-- graceful shutdown bound: 10 s over the HTTP server close plus the telemetry flush (exit 1 when either fails, 0 on a clean or timed-out shutdown);
+- graceful shutdown bound: 10 s over the HTTP server close plus the telemetry flush (exit 1 when either fails or when the bound is reached before the flush completes; 0 only on a clean shutdown);
 - rate-limit window: 60 s, at most 10 000 tracked clients, fixed-window (up to 2× the limit across a boundary, no global cap);
 - rejection log sampling: first event per method/route-template/status/reason per rolling 60 s window, at most 256 tracked keys;
 - log queue: 2 048 records, batch of 512, export timeout 30 s (worst case ~150 MiB queued, ~300 MiB during an export). Malformed, oversized and unsupported bodies additionally produce one `otel-utils-fastify` client-error WARN per request.
@@ -520,7 +520,7 @@ To verify the adapter is forwarding:
 
 - `kubectl logs -n fluxcd-notifications-otel-adapter deploy/fluxcd-notifications-otel-adapter` — each accepted event prints a `[level] [fluxcd-notifications] …` line unless `OPENTELEMETRY_CONSOLE_LOG_MODE` is `fallback` with a collector configured or `never`;
 - query otel-light for the service name `fluxcd-notifications`, e.g. `GET /api/analytics/logs?serviceName=fluxcd-notifications&keywords=<cluster>`;
-- `GET /api/status` returns `{"started": true, "version": "0.14.1"}`.
+- `GET /api/status` returns `{"started": true, "version": "0.18.0"}`.
 
 Useful alerts:
 

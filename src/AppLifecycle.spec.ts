@@ -77,6 +77,8 @@ jest.mock("fastify", () => ({
 
 let initialSigtermListeners: Function[] = [];
 let initialSigintListeners: Function[] = [];
+let initialUnhandledRejectionListeners: Function[] = [];
+let initialUncaughtExceptionListeners: Function[] = [];
 
 beforeEach(() => {
   jest.clearAllMocks();
@@ -94,6 +96,8 @@ beforeEach(() => {
 
   initialSigtermListeners = process.listeners("SIGTERM");
   initialSigintListeners = process.listeners("SIGINT");
+  initialUnhandledRejectionListeners = process.listeners("unhandledRejection");
+  initialUncaughtExceptionListeners = process.listeners("uncaughtException");
 });
 
 afterEach(() => {
@@ -105,6 +109,16 @@ afterEach(() => {
   for (const listener of process.listeners("SIGINT")) {
     if (!initialSigintListeners.includes(listener)) {
       process.removeListener("SIGINT", listener);
+    }
+  }
+  for (const listener of process.listeners("unhandledRejection")) {
+    if (!initialUnhandledRejectionListeners.includes(listener)) {
+      process.removeListener("unhandledRejection", listener);
+    }
+  }
+  for (const listener of process.listeners("uncaughtException")) {
+    if (!initialUncaughtExceptionListeners.includes(listener)) {
+      process.removeListener("uncaughtException", listener);
     }
   }
   jest.restoreAllMocks();
@@ -405,11 +419,117 @@ describe("App lifecycle", () => {
     const elapsed = Date.now() - startedAt;
 
     expect(elapsed).toBeLessThan(2_000);
-    expect(exit).toHaveBeenCalledWith(0);
+    expect(exit).toHaveBeenCalledWith(1);
     expect(mockFastifyClose).toHaveBeenCalledTimes(1);
     expect(mockAppLogger.warn).toHaveBeenCalledWith(
       expect.stringContaining("Shutdown timed out after 25 ms"),
     );
+  });
+
+  it("registers SIGTERM/SIGINT handlers once across starts", async () => {
+    const { start } = require("./App");
+    const sigtermBefore = process.listenerCount("SIGTERM");
+    const sigintBefore = process.listenerCount("SIGINT");
+
+    await start();
+    await start();
+
+    expect(process.listenerCount("SIGTERM")).toBe(sigtermBefore + 1);
+    expect(process.listenerCount("SIGINT")).toBe(sigintBefore + 1);
+  });
+
+  it("resets shutdown state on a restart", async () => {
+    const exit = jest.fn();
+    const { start, stop } = require("./App");
+
+    await start({ exit });
+    await stop({ exit });
+    await start({ exit });
+    await stop({ exit });
+
+    expect(mockFastifyClose).toHaveBeenCalledTimes(2);
+    expect(mockLoggerShutdown).toHaveBeenCalledTimes(2);
+    expect(exit).toHaveBeenCalledTimes(2);
+    expect(exit).toHaveBeenNthCalledWith(1, 0);
+    expect(exit).toHaveBeenNthCalledWith(2, 0);
+  });
+
+  it("logs and exits 1 on a late flush failure after the timeout", async () => {
+    jest.useFakeTimers();
+    try {
+      mockLoggerShutdown.mockImplementation(
+        () =>
+          new Promise<void>((_resolve, reject) => {
+            setTimeout(() => reject(new Error("late flush boom")), 1_000);
+          }),
+      );
+      const exit = jest.fn();
+      const { start, stop } = require("./App");
+      await start({ exit });
+
+      const stopPromise = stop({ exit, shutdownTimeoutMs: 10 });
+      await jest.advanceTimersByTimeAsync(10);
+      await stopPromise;
+
+      expect(exit).toHaveBeenCalledWith(1);
+      expect(mockAppLogger.warn).toHaveBeenCalledWith(
+        expect.stringContaining("Shutdown timed out after 10 ms"),
+      );
+
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(mockAppLogger.error).toHaveBeenCalledWith(
+        "Error during shutdown",
+        expect.objectContaining({ message: "late flush boom" }),
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("installs process error handlers once and handles unhandled rejections", async () => {
+    const { main } = require("./App");
+    const before = process.listenerCount("unhandledRejection");
+    const exit = jest.fn();
+
+    await main({ exit });
+    await main({ exit });
+
+    expect(process.listenerCount("unhandledRejection")).toBe(before + 1);
+    const added = process
+      .listeners("unhandledRejection")
+      .filter((listener) => !initialUnhandledRejectionListeners.includes(listener));
+    expect(added).toHaveLength(1);
+
+    (added[0] as (reason: unknown) => void)(new Error("boom"));
+
+    expect(mockAppLogger.error).toHaveBeenCalledWith(
+      "Unhandled promise rejection",
+      expect.objectContaining({ message: "boom" }),
+    );
+    expect(exit).toHaveBeenCalledWith(1);
+  });
+
+  it("installs process error handlers once and handles uncaught exceptions", async () => {
+    const { main } = require("./App");
+    const before = process.listenerCount("uncaughtException");
+    const exit = jest.fn();
+
+    await main({ exit });
+    await main({ exit });
+
+    expect(process.listenerCount("uncaughtException")).toBe(before + 1);
+    const added = process
+      .listeners("uncaughtException")
+      .filter((listener) => !initialUncaughtExceptionListeners.includes(listener));
+    expect(added).toHaveLength(1);
+
+    (added[0] as (error: unknown) => void)(new Error("boom"));
+
+    expect(mockAppLogger.error).toHaveBeenCalledWith(
+      "Uncaught exception",
+      expect.objectContaining({ message: "boom" }),
+    );
+    expect(exit).toHaveBeenCalledWith(1);
   });
 
   it("should be safe to stop when start never ran", async () => {
