@@ -383,7 +383,9 @@ function normalizedMethod(method: string): string {
 
 export function registerRoutes(fastify: FastifyInstance, config: Config): void {
   const logger = OTelLogger().createModuleLogger(FLUX_NOTIFICATIONS_MODULE);
-  const otelLogger = OTelLogger().getLogger();
+  // Resolve the logger per request: startup awaits initOTel before registering
+  // routes, and a later re-initialisation must not leave this closure stale.
+  const getOtelLogger = () => OTelLogger().getLogger();
   const consoleLogMode = config.OPENTELEMETRY_CONSOLE_LOG_MODE;
   const eventsTotal = OTelMeter().createCounter("events_total");
   const rejectedEventsTotal = OTelMeter().createCounter("rejected_events_total");
@@ -618,6 +620,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
         attributes["flux.attributes.truncated"] = true;
       }
 
+      const otelLogger = getOtelLogger();
       if (otelLogger) {
         // otel-light correlates logs from the trace.id/span.id attributes only,
         // not from the OTLP traceId/spanId fields of the record.

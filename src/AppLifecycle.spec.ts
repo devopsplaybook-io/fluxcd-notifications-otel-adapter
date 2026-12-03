@@ -156,6 +156,47 @@ describe("App lifecycle", () => {
     );
   });
 
+  it("should not register routes until the OTel logger init settles", async () => {
+    let resolveInit: () => void = () => {};
+    const deferredPromise = new Promise<void>((resolve) => {
+      resolveInit = resolve;
+    });
+    mockStandardLogger.initOTel.mockReturnValueOnce(deferredPromise);
+    const { start } = require("./App");
+
+    const startPromise = start();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(mockRegisterRoutes).not.toHaveBeenCalled();
+    expect(mockFastifyListen).not.toHaveBeenCalled();
+
+    resolveInit();
+    await startPromise;
+
+    expect(mockRegisterRoutes).toHaveBeenCalledWith(
+      mockFastifyInstance,
+      mockConfig,
+    );
+  });
+
+  it("should exit 1 when the OTel logger init fails", async () => {
+    mockStandardLogger.initOTel.mockRejectedValueOnce(
+      new Error("invalid logs endpoint"),
+    );
+    const exit = jest.fn();
+    const { main } = require("./App");
+
+    await main({ exit });
+
+    expect(exit).toHaveBeenCalledWith(1);
+    expect(mockRegisterRoutes).not.toHaveBeenCalled();
+    expect(mockFastifyListen).not.toHaveBeenCalled();
+    expect(mockAppLogger.error).toHaveBeenCalledWith(
+      "Error starting fluxcd-notifications-otel-adapter",
+      expect.objectContaining({ message: "invalid logs endpoint" }),
+    );
+  });
+
   it("should pass a CIDR list to Fastify and log the client IP model", async () => {
     mockConfig.TRUST_PROXY = "10.0.0.0/8, loopback";
     const { start } = require("./App");

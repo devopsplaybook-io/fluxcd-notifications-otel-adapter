@@ -144,7 +144,10 @@ export async function start(options?: AppOptions): Promise<FastifyInstance> {
   // (Kubernetes subPath ConfigMap mounts are not updated in place either).
   OTelSetTracer(new StandardTracer(config));
   OTelSetMeter(new StandardMeter(config));
-  OTelLogger().initOTel(config);
+  // Await the logger init: it rejects on an invalid collector configuration,
+  // and registerRoutes must only run once getLogger() can return the configured
+  // logger (otherwise every event silently takes the console fallback path).
+  await OTelLogger().initOTel(config);
 
   logger.info("====== Starting fluxcd-notifications-otel-adapter Server ======");
 
