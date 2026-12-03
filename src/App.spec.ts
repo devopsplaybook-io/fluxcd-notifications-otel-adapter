@@ -34,6 +34,7 @@ jest.mock("./Config", () => ({ Config: jest.fn() }));
 // under test with an in-place require after jest.mock registration.
 const { registerRoutes, sanitizeForConsole, truncate } = require("./AppRoutes");
 const { FASTIFY_OPTIONS } = require("./App");
+const { MAX_TRACKED_METRIC_LABEL_VALUES } = require("./BoundedLabelSet");
 
 import Fastify from "fastify";
 import { SeverityNumber } from "@opentelemetry/api-logs";
@@ -1157,6 +1158,25 @@ describe("App API routes", () => {
         );
         expect(mockModuleLogger.warn).not.toHaveBeenCalled();
       });
+
+      it("should strip the query string from the 404 response body", async () => {
+        const response = await fastify.inject({
+          method: "GET",
+          url: "/nope?token=s3cr3t&x=1",
+        });
+
+        expect(response.statusCode).toBe(404);
+        expect(response.json()).toEqual({
+          message: "Route GET:/nope not found",
+          error: "Not Found",
+          statusCode: 404,
+        });
+        expect(response.body).not.toContain("token");
+        expect(response.body).not.toContain("s3cr3t");
+        expect(mockModuleLogger.info).toHaveBeenCalledWith(
+          "Webhook request rejected: route=GET /nope status=404 reason=bad_request",
+        );
+      });
     });
 
     describe("rate limiting", () => {
@@ -1392,6 +1412,45 @@ describe("App API routes", () => {
         expect(attributes.cluster).toHaveLength(64);
         expect(attributes.reason).toMatch(/^[a-z0-9_.:-]+$/);
         expect(attributes.cluster).toMatch(/^[A-Za-z0-9_.:-]+$/);
+      });
+
+      it("should keep the 64th distinct metric value verbatim at the boundary", async () => {
+        for (let i = 0; i < MAX_TRACKED_METRIC_LABEL_VALUES; i++) {
+          await postEvent({
+            message: "ok",
+            reason: `reason-${i}`,
+            metadata: { cluster: `cluster-${i}` },
+          });
+        }
+
+        const last = MAX_TRACKED_METRIC_LABEL_VALUES - 1;
+        expect(mockEventsCounter.add.mock.calls[last][1]).toEqual({
+          cluster: `cluster-${last}`,
+          reason: `reason-${last}`,
+          severity: "unknown",
+        });
+      });
+
+      it("should map overflow metric labels to other while the log keeps the raw values", async () => {
+        for (let i = 0; i <= MAX_TRACKED_METRIC_LABEL_VALUES; i++) {
+          await postEvent({
+            message: "ok",
+            reason: `reason-${i}`,
+            metadata: { cluster: `cluster-${i}` },
+          });
+        }
+
+        const overflow = MAX_TRACKED_METRIC_LABEL_VALUES;
+        expect(mockEventsCounter.add).toHaveBeenCalledTimes(overflow + 1);
+        expect(mockEventsCounter.add.mock.calls[overflow][1]).toEqual({
+          cluster: "other",
+          reason: "other",
+          severity: "unknown",
+        });
+        const record =
+          mockRawEmit.mock.calls[mockRawEmit.mock.calls.length - 1][0];
+        expect(record.attributes["flux.cluster"]).toBe(`cluster-${overflow}`);
+        expect(record.attributes["flux.reason"]).toBe(`reason-${overflow}`);
       });
 
       it("should reuse the same metric series for identical events", async () => {

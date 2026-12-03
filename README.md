@@ -118,12 +118,15 @@ The adapter creates two OTLP counters, exported **only when `OPENTELEMETRY_COLLE
 - `fluxcd-notifications.events_total{cluster, reason, severity}` — accepted events,
 - `fluxcd-notifications.rejected_events_total{reason}` — rejected requests.
 
-Metric labels are low-cardinality and bounded:
+Metric labels are bounded:
 
 - `cluster` is trimmed, unsupported characters (`[^A-Za-z0-9_.:-]`) become `_`, case is preserved;
 - `reason` is trimmed, lower-cased and sanitized the same way;
 - `severity` is `info`, `warn`, `error` or `unknown`;
-- every label value falls back to `unknown` when empty and is capped at 64 characters.
+- every label value falls back to `unknown` when empty and is capped at 64 characters;
+- the number of distinct values is bounded too: each process tracks at most the first **64 distinct `cluster` values** and **64 distinct `reason` values**, and any further new value is emitted as **`other`**. `events_total` therefore has at most 65 × 65 × 4 = **16,900 series per process**; with cumulative temporality those series are kept for the process lifetime. The raw `cluster` and `reason` values still appear unchanged in the log record body and `flux.*` attributes.
+
+Because the bound is first-seen, an unauthenticated client can occupy the limited slots first under the fail-open default and push legitimate values to `other`. This only degrades label fidelity, never memory, but it is another reason to set `WEBHOOK_AUTHORIZATION_HEADER` (see [Securing the webhook endpoint](#securing-the-webhook-endpoint)).
 
 No per-object metrics are emitted.
 
@@ -422,6 +425,7 @@ Fixed limits (not configurable):
 - message: 16 384 code points (16 KiB, up to ~64 KiB of UTF-16 data; truncated, with `flux.message.truncated=true`);
 - every other input-derived string attribute: 256 code points (truncated, with `flux.attributes.truncated=true`);
 - metric label values: 64 characters;
+- metric label cardinality: at most 64 distinct values per label per process (further new values become `other`);
 - truncation counts code points, so it never splits a surrogate pair;
 - HTTP connection timeout 10 s, request timeout 15 s, keep-alive timeout 72 s;
 - graceful shutdown bound: 10 s over the HTTP server close plus the telemetry flush (exit 1 when either fails, 0 on a clean or timed-out shutdown);

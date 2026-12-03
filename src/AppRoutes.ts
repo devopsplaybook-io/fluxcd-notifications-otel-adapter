@@ -11,6 +11,7 @@ import type {
 } from "fastify";
 import { timingSafeEqual } from "node:crypto";
 import { isIP } from "node:net";
+import { BoundedLabelSet } from "./BoundedLabelSet";
 import type { Config } from "./Config";
 import { OTelLogger, OTelMeter } from "./OTelContext";
 import { RateLimiter, resolveRateLimitPerMinute } from "./RateLimiter";
@@ -390,6 +391,11 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
   const eventsTotal = OTelMeter().createCounter("events_total");
   const rejectedEventsTotal = OTelMeter().createCounter("rejected_events_total");
 
+  // events_total labels are input-derived: cap the number of distinct values so
+  // a burst cannot grow the cumulative metric series count without bound.
+  const metricClusters = new BoundedLabelSet();
+  const metricReasons = new BoundedLabelSet();
+
   // Tracks requests already accounted for by the handler or a dedicated hook,
   // so the error handler never counts the same rejection twice.
   const rejectedRequests = new WeakSet<object>();
@@ -665,8 +671,8 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
       }
 
       eventsTotal.add(1, {
-        cluster: normalizeMetricCluster(cluster),
-        reason: normalizeMetricReason(reason),
+        cluster: metricClusters.resolve(normalizeMetricCluster(cluster)),
+        reason: metricReasons.resolve(normalizeMetricReason(reason)),
         severity: metricSeverity,
       });
       reply.status(200).send({ status: "ok" });
@@ -699,8 +705,9 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
     // Unknown routes are noise while being scanned: log the sampled first
     // occurrence at INFO and keep the exact count in rejected_events_total.
     recordRejection(request, 404, "bad_request", undefined, "info");
+    const path = request.url.split("?")[0];
     reply.status(404).send({
-      message: `Route ${request.method}:${request.url} not found`,
+      message: `Route ${request.method}:${path} not found`,
       error: "Not Found",
       statusCode: 404,
     });
