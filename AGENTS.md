@@ -14,6 +14,7 @@ fluxcd-notifications-otel-adapter/
     Config.ts             # Extends ConfigBase from @devopsplaybook.io/common-utils
     RateLimiter.ts        # In-process per-client-IP fixed-window rate limiter
     RejectionLogSampler.ts # Bounded per-key 60 s sampler for rejection log lines
+    BoundedLabelSet.ts    # Caps the distinct values emitted for an input-derived metric label
     TrustProxy.ts         # Validates TRUST_PROXY into a Fastify trustProxy setting
     OTelContext.ts        # Calls createOTelContext() once and re-exports its accessors
     App.spec.ts           # Route integration tests (Fastify inject on registerRoutes)
@@ -24,6 +25,7 @@ fluxcd-notifications-otel-adapter/
     OTelContext.spec.ts   # OTelContext wiring tests
     RateLimiter.spec.ts   # Rate limiter tests
     RejectionLogSampler.spec.ts # Rejection log sampler tests
+    BoundedLabelSet.spec.ts # Bounded metric label set tests
     TrustProxy.spec.ts    # TRUST_PROXY parsing tests
   config.json             # Default runtime configuration (empty object)
   .nvmrc                  # Node.js 26 (matches engines and node:26-alpine)
@@ -79,7 +81,7 @@ The constructor also overrides `VERSION` with the application's `package.json` v
 4. Fastify rejects oversized bodies (`413`, 64 KiB limit) and unsupported content types (`415`) before the handler runs
 5. The handler requires only a non-empty `message`: a missing/blank message is `400 invalid_payload`. `reason` and `metadata.cluster` default to `unknown`; a non-string `severity` is treated as absent (`unknown`) without failing the request
 6. Accepted events are emitted as one OTel log record via `StandardLogger.getLogger().emit()` when a logs endpoint is configured: severity mapped from the Flux severity (info→INFO, error→ERROR, warn/warning→WARN, else INFO), body `<cluster>: <reason> - <message>`, and `flux.*` attributes (cluster, reason, severity, object kind/name/namespace/apiVersion/uid, revision, reporting_controller, `flux.message.truncated`, `flux.attributes.truncated` when applicable) with the request OTel context attached. A console line `[level] [fluxcd-notifications] <body>` is printed unless `OPENTELEMETRY_CONSOLE_LOG_MODE` is `fallback` with a logs endpoint configured or `never` (info → stdout, warn/error → stderr); with no logs endpoint the event goes to the console only through the module logger, which honours the same mode. Every input-derived string attribute is capped at 256 code points (code-point aware, never splitting a surrogate pair)
-7. Events are counted in `events_total{cluster, reason, severity}`; counters are only exported when a metrics endpoint is configured
+7. Events are counted in `events_total{cluster, reason, severity}`; counters are only exported when a metrics endpoint is configured. The `cluster` and `reason` labels are input-derived but the series count is bounded: each process emits at most the first 64 distinct normalized values per label and maps every further new value to `other` (raw values stay in the log record/body), so `events_total` has at most 65 × 65 × 4 = 16,900 series
 8. The response is `{"status":"ok"}`; a health check is available at `GET /api/status` → `{ started: true, version: "<version>" }`
 
 Rejection reasons counted exactly once in `rejected_events_total{reason}`: `invalid_payload` (400), `invalid_json` (400), `unauthorized` (401), `bad_request` (404 and other 4xx), `payload_too_large` (413), `unsupported_media_type` (415), `rate_limited` (429). Each rejection always increments the counter, but its log line is sampled: at most once per HTTP method (unknown methods collapse to `OTHER`), registered route template (`unmatched` for 404s), status and reason per rolling 60 s window; later events are reported as `suppressed=<n>` on the next line. 404s log at INFO, other rejections at WARN. The logged route is method + path without the query string. `invalid_payload` logs structure/type tokens only (`body_type=object key_count=… has_message=… message_type=…`), never key names or values; `invalid_json` logs no body. 5xx responses are logged at ERROR (with message and code) and are **not** counted as rejections; their response body is a fixed generic `{statusCode, error: "Internal Server Error"}`, never the thrown message/code.
@@ -155,7 +157,7 @@ npm run lint     # oxlint check
 npm test         # Jest tests with coverage
 ```
 
-All three must pass. Jest enforces global coverage thresholds of 85% statements, 80% branches, 85% functions and 85% lines (`jest.config.js`). Current numbers on `main`: 208 tests, 98.09% statements/lines, 94.13% branches, 100% functions.
+All three must pass. Jest enforces global coverage thresholds of 85% statements, 80% branches, 85% functions and 85% lines (`jest.config.js`). Current numbers on `main`: 226 tests, 98.16% statements/lines, 94.38% branches, 100% functions.
 
 For changes touching deployment examples or documentation paths, also verify the Kustomize output still builds:
 

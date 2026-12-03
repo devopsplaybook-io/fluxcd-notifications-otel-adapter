@@ -22,6 +22,7 @@ jest.mock("./Config", () => ({ Config: jest.fn() }));
 // under test with in-place requires after jest.mock registration.
 const { registerRoutes } = require("./AppRoutes");
 const { FASTIFY_OPTIONS } = require("./App");
+const { MAX_TRACKED_METRIC_LABEL_VALUES } = require("./BoundedLabelSet");
 const Fastify = require("fastify").default;
 const {
   AggregationTemporality,
@@ -277,5 +278,34 @@ describe("rejection metrics (in-memory reader)", () => {
     });
     expect(points[0].value).toBe(1);
     expect(await dataPoints(REJECTED_METRIC)).toHaveLength(0);
+  });
+
+  it("bounds the series count for a burst of distinct cluster and reason values", async () => {
+    setup({ WEBHOOK_RATE_LIMIT_PER_MINUTE: 0 });
+
+    const requests = MAX_TRACKED_METRIC_LABEL_VALUES + 36;
+    for (let i = 0; i < requests; i++) {
+      const response = await fastify!.inject({
+        method: "POST",
+        url: "/",
+        payload: {
+          message: "ok",
+          reason: `reason-${i}`,
+          metadata: { cluster: `cluster-${i}` },
+        },
+      });
+      expect(response.statusCode).toBe(200);
+    }
+
+    const points = await dataPoints(EVENTS_METRIC);
+    expect(points).toHaveLength(MAX_TRACKED_METRIC_LABEL_VALUES + 1);
+    const clusters = new Set(points.map((point) => point.attributes.cluster));
+    const reasons = new Set(points.map((point) => point.attributes.reason));
+    expect(clusters.size).toBe(MAX_TRACKED_METRIC_LABEL_VALUES + 1);
+    expect(reasons.size).toBe(MAX_TRACKED_METRIC_LABEL_VALUES + 1);
+    expect(clusters.has("other")).toBe(true);
+    expect(reasons.has("other")).toBe(true);
+    const total = points.reduce((sum, point) => sum + point.value, 0);
+    expect(total).toBe(requests);
   });
 });
