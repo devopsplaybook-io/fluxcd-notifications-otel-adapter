@@ -111,12 +111,15 @@ function mapSeverity(severity: unknown): {
   }
 }
 
-// Console (and ModuleLogger fallback) rendering only: strip ANSI escape
-// sequences and control characters so an event cannot forge log lines. The
-// OTel record body and flux.* attributes keep the raw values on purpose.
+// Console (and ModuleLogger fallback) rendering uses this, and so do the
+// input-derived OTel attribute values: strip ANSI escape sequences and control
+// characters so an event cannot forge log lines or inject controls into
+// exported attributes. The OTel record body keeps the raw values on purpose
+// (it is structured text that may legitimately span lines), so backends and
+// viewers must treat it as untrusted opaque text.
 // A single left-to-right scan keeps this linear even for adversarial input
 // such as many repeated OSC starts without a terminator.
-export function sanitizeForConsole(value: string): string {
+export function sanitizeText(value: string): string {
   let out = "";
   let runStart = 0;
   let i = 0;
@@ -231,6 +234,12 @@ function boundAttribute(value: string, onTruncated: () => void): string {
   return bounded;
 }
 
+// Sanitize before truncating so an escape sequence cannot be cut in half;
+// onTruncated still fires only on real truncation.
+function sanitizeAttribute(value: string, onTruncated: () => void): string {
+  return boundAttribute(sanitizeText(value), onTruncated);
+}
+
 function setIfPresent(
   attributes: Record<string, string | boolean>,
   key: string,
@@ -238,7 +247,7 @@ function setIfPresent(
   onTruncated: () => void,
 ): void {
   if (typeof value === "string" && value) {
-    attributes[key] = boundAttribute(value, onTruncated);
+    attributes[key] = sanitizeAttribute(value, onTruncated);
   }
 }
 
@@ -406,7 +415,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
 
   const requestRoute = (request: FastifyRequest): string => {
     const path = request.url.split("?")[0];
-    return `${request.method} ${truncate(sanitizeForConsole(path), MAX_ROUTE_LENGTH)}`;
+    return `${request.method} ${truncate(sanitizeText(path), MAX_ROUTE_LENGTH)}`;
   };
 
   // The route template (never the raw path) keeps the sampling-key space small;
@@ -569,9 +578,9 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
       const bodyText = `${cluster}: ${reason} - ${emittedMessage}`;
 
       const attributes: Record<string, string | boolean> = {
-        "flux.cluster": cluster,
-        "flux.reason": reason,
-        "flux.severity": boundAttribute(fluxSeverity, markAttributeTruncated),
+        "flux.cluster": sanitizeAttribute(cluster, markAttributeTruncated),
+        "flux.reason": sanitizeAttribute(reason, markAttributeTruncated),
+        "flux.severity": sanitizeAttribute(fluxSeverity, markAttributeTruncated),
       };
       if (messageTruncated) {
         attributes["flux.message.truncated"] = true;
@@ -611,7 +620,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
       }
       const revision = findRevision(event.metadata);
       if (revision) {
-        attributes["flux.revision"] = boundAttribute(
+        attributes["flux.revision"] = sanitizeAttribute(
           revision,
           markAttributeTruncated,
         );
@@ -648,7 +657,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
         // mirror while a collector exists ("fallback") or unconditionally
         // ("never"). An invalid value follows otel-utils' "always" default.
         if (consoleLogMode !== "never" && consoleLogMode !== "fallback") {
-          const line = `[${logLevel}] [${FLUX_NOTIFICATIONS_MODULE}] ${sanitizeForConsole(bodyText)}`;
+          const line = `[${logLevel}] [${FLUX_NOTIFICATIONS_MODULE}] ${sanitizeText(bodyText)}`;
           if (logLevel === "error") {
             console.error(line);
           } else if (logLevel === "warn") {
@@ -660,7 +669,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
       } else {
         // No OTel logger configured (collector endpoint unset): ModuleLogger
         // still prints the record to the console for pod logs.
-        const fallbackBody = sanitizeForConsole(bodyText);
+        const fallbackBody = sanitizeText(bodyText);
         if (logLevel === "error") {
           logger.error(fallbackBody);
         } else if (logLevel === "warn") {
@@ -687,7 +696,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
     }
     if (statusCode >= 500) {
       logger.error(
-        `Webhook request failed: route=${requestRoute(request)} status=${statusCode} code=${truncate(sanitizeForConsole(String(error.code ?? "unknown")), MAX_EXCERPT_LENGTH)} message=${truncate(sanitizeForConsole(error.message), MAX_EXCERPT_LENGTH)}`,
+        `Webhook request failed: route=${requestRoute(request)} status=${statusCode} code=${truncate(sanitizeText(String(error.code ?? "unknown")), MAX_EXCERPT_LENGTH)} message=${truncate(sanitizeText(error.message), MAX_EXCERPT_LENGTH)}`,
       );
       sendError(reply, error, statusCode);
       return;
@@ -696,7 +705,7 @@ export function registerRoutes(fastify: FastifyInstance, config: Config): void {
       request,
       statusCode,
       mapErrorRejectionReason(error, statusCode),
-      `message=${truncate(sanitizeForConsole(error.message), MAX_EXCERPT_LENGTH)}`,
+      `message=${truncate(sanitizeText(error.message), MAX_EXCERPT_LENGTH)}`,
     );
     sendError(reply, error, statusCode);
   });

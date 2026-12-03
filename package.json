@@ -1,6 +1,6 @@
 {
   "name": "fluxcd-notifications-otel-adapter",
-  "version": "0.17.0",
+  "version": "0.18.0",
   "author": "",
   "license": "MIT",
   "engines": {

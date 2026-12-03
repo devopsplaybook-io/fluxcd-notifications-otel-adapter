@@ -40,9 +40,39 @@ const logger = OTelLogger().createModuleLogger("app");
 let fastifyInstance: FastifyInstance | undefined;
 let stopPromise: Promise<void> | undefined;
 let shuttingDown = false;
+let currentOptions: AppOptions | undefined;
+let signalHandlersRegistered = false;
+let processErrorHandlersRegistered = false;
 
 function getExit(options?: AppOptions): (code: number) => void {
   return options?.exit ?? process.exit;
+}
+
+function asError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value));
+}
+
+// Signals are handled once per process: a repeated start() must not stack
+// listeners, and each handler reads the latest options from currentOptions.
+function registerSignalHandlersOnce(): void {
+  if (signalHandlersRegistered) return;
+  signalHandlersRegistered = true;
+  process.on("SIGTERM", () => handleSignal("SIGTERM", currentOptions));
+  process.on("SIGINT", () => handleSignal("SIGINT", currentOptions));
+}
+
+// Installed by main() only, so tests that just call start() are not polluted.
+function registerProcessErrorHandlersOnce(options?: AppOptions): void {
+  if (processErrorHandlersRegistered) return;
+  processErrorHandlersRegistered = true;
+  process.on("unhandledRejection", (reason) => {
+    logger.error("Unhandled promise rejection", asError(reason));
+    getExit(options)(1);
+  });
+  process.on("uncaughtException", (error) => {
+    logger.error("Uncaught exception", asError(error));
+    getExit(options)(1);
+  });
 }
 
 function handleSignal(signal: NodeJS.Signals, options?: AppOptions): void {
@@ -56,10 +86,7 @@ function handleSignal(signal: NodeJS.Signals, options?: AppOptions): void {
   logger.info(`Received ${signal}; shutting down`);
 
   stop(options).catch((error: unknown) => {
-    logger.error(
-      "Error during shutdown",
-      error instanceof Error ? error : new Error(String(error)),
-    );
+    logger.error("Error during shutdown", asError(error));
     exit(1);
   });
 }
@@ -70,6 +97,7 @@ async function performStop(options?: AppOptions): Promise<void> {
     options?.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
 
   let shutdownFailed = false;
+  let shutdownSettled = false;
   const shutdown = (async () => {
     if (fastifyInstance) {
       const instance = fastifyInstance;
@@ -81,13 +109,14 @@ async function performStop(options?: AppOptions): Promise<void> {
       OTelTracer()?.shutdown?.(),
       OTelMeter()?.shutdown?.(),
     ]);
-  })().catch((error: unknown) => {
-    shutdownFailed = true;
-    logger.error(
-      "Error during shutdown",
-      error instanceof Error ? error : new Error(String(error)),
-    );
-  });
+  })()
+    .catch((error: unknown) => {
+      shutdownFailed = true;
+      logger.error("Error during shutdown", asError(error));
+    })
+    .finally(() => {
+      shutdownSettled = true;
+    });
 
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => {
@@ -105,14 +134,17 @@ async function performStop(options?: AppOptions): Promise<void> {
       clearTimeout(timer);
     }
   }
-  exit(shutdownFailed ? 1 : 0);
+  // shutdownSettled is only true when the flush chain completed before the
+  // race resolved; when the timeout wins with the flush still pending the exit
+  // code must signal the unconfirmed flush.
+  exit(shutdownFailed || !shutdownSettled ? 1 : 0);
 }
 
 /**
  * Stops accepting requests, closes the HTTP server and flushes the OTel
  * providers under one bounded timeout, then exits: 1 when the close or a
- * flush fails, 0 on a clean shutdown or when the bound is reached.
- * Idempotent: concurrent or repeated calls share one shutdown.
+ * flush fails or the bound is reached before the flush completes, 0 only on a
+ * clean shutdown. Idempotent: concurrent or repeated calls share one shutdown.
  */
 export async function stop(options?: AppOptions): Promise<void> {
   if (!stopPromise) {
@@ -127,6 +159,11 @@ export async function stop(options?: AppOptions): Promise<void> {
  * request time; collector endpoints and export intervals are fixed at startup.
  */
 export async function start(options?: AppOptions): Promise<FastifyInstance> {
+  // Reset the per-start shutdown state before anything else can observe it.
+  stopPromise = undefined;
+  shuttingDown = false;
+  currentOptions = options;
+
   const config = new Config();
   await config.reload();
 
@@ -209,13 +246,13 @@ export async function start(options?: AppOptions): Promise<FastifyInstance> {
   logger.info("API Listening");
 
   fastifyInstance = fastify;
-  process.on("SIGTERM", () => handleSignal("SIGTERM", options));
-  process.on("SIGINT", () => handleSignal("SIGINT", options));
+  registerSignalHandlersOnce();
 
   return fastify;
 }
 
 export async function main(options?: AppOptions): Promise<void> {
+  registerProcessErrorHandlersOnce(options);
   const exit = getExit(options);
   try {
     await start(options);
