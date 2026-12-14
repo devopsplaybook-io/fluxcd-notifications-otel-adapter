@@ -144,7 +144,7 @@ Project-specific configuration values:
 
 GitHub Actions workflows use reusable workflows from `devopsplaybook-io/common-utils`:
 
-- `pr-check.yml` — runs on PR to `main`: version check, `npm ci`, build, lint, test, coverage upload, audit gate (high/critical production advisories) and Docker build/push of `beta-pr-<n>` and `beta`
+- `pr-check.yml` — runs on PR to `main`: version check, `npm ci`, build, lint, test, coverage upload, audit gate (high/critical production advisories) and Docker build/push of `beta-pr-<n>` only (`beta` is written solely by the merge build, since common-utils 2.15.0)
 - `main-build.yml` — runs on merge to `main`: audit and promotion of the exact PR-validated image to `0.18.0`, `0.18`, `0`, `latest` and `beta` (no rebuild)
 
 ## Post-Change Validation
