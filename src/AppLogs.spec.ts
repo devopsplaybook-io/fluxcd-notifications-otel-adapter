@@ -96,6 +96,7 @@ let initialUnhandledRejectionListeners: Function[] = [];
 let initialUncaughtExceptionListeners: Function[] = [];
 
 beforeEach(() => {
+  process.env.OPENTELEMETRY_TEST_EXPORT = "true";
   jest.clearAllMocks();
   exporterOptions.length = 0;
   exportedRecords.length = 0;
