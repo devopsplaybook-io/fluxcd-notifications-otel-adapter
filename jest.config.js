@@ -24,6 +24,7 @@ module.exports = {
   coverageProvider: "v8",
   testMatch: ["/**/src/**/*.spec.(ts|js)"],
   testEnvironment: "node",
+  setupFilesAfterEnv: ["<rootDir>/jest.setup.ts"],
   collectCoverageFrom: ["src/**/*.ts", "!src/**/*.spec.ts"],
   coverageThreshold: {
     global: {
